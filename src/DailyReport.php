@@ -29,6 +29,7 @@ class DailyReport
             'app_version' => config('aom.app_version'),
             'php_version' => PHP_VERSION,
             'laravel_version' => app()->version(),
+            'app_debug' => (bool) config('app.debug'),
             'packages' => $this->packages(),
             'advisories' => $this->advisories(),
             'backup' => $this->backup(),
