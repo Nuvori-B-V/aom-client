@@ -34,10 +34,10 @@ class AomClientServiceProvider extends ServiceProvider
         $this->publishes([__DIR__.'/../config/aom.php' => config_path('aom.php')], 'aom-config');
         $this->loadViewsFrom(__DIR__.'/../resources/views', 'aom');
 
-        Route::get('aom/health', fn () => $this->app->make(HealthCheck::class)->response())->name('aom.health');
-        Route::get('aom/feedback.js', fn () => $this->app->make(Feedback::class)->script())->name('aom.feedback.script');
-        Route::get('aom/feedback.css', fn () => $this->app->make(Feedback::class)->style())->name('aom.feedback.style');
-        Route::post('aom/feedback', fn (Request $request) => $this->app->make(Feedback::class)->send($request))
+        Route::get('aom/health', static fn () => app(HealthCheck::class)->response())->name('aom.health');
+        Route::get('aom/feedback.js', static fn () => app(Feedback::class)->script())->name('aom.feedback.script');
+        Route::get('aom/feedback.css', static fn () => app(Feedback::class)->style())->name('aom.feedback.style');
+        Route::post('aom/feedback', static fn (Request $request) => app(Feedback::class)->send($request))
             ->middleware(['web', 'auth'])
             ->name('aom.feedback');
 
