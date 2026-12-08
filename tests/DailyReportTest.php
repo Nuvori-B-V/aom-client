@@ -93,6 +93,7 @@ class DailyReportTest extends TestCase
             && $request['app_version'] === '2.4.1'
             && $request['php_version'] === PHP_VERSION
             && $request['laravel_version'] === app()->version()
+            && $request['app_debug'] === (bool) config('app.debug')
             && isset($request['packages']['laravel/framework'])
             && $request['advisories'] === [[
                 'package' => 'guzzlehttp/psr7',
