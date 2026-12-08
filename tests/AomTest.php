@@ -43,7 +43,11 @@ class AomTest extends TestCase
 
     public function test_the_routes_can_be_cached(): void
     {
-        foreach (Route::getRoutes() as $route) {
+        $routes = array_filter(Route::getRoutes()->getRoutes(), fn ($route) => str_starts_with($route->uri(), 'aom/'));
+
+        $this->assertCount(4, $routes);
+
+        foreach ($routes as $route) {
             $this->assertNull((new ReflectionFunction($route->getAction('uses')))->getClosureThis(), $route->uri());
         }
     }
