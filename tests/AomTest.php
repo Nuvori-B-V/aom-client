@@ -4,7 +4,9 @@ namespace Nuvori\AomClient\Tests;
 
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Route;
 use Nuvori\AomClient\Aom;
+use ReflectionFunction;
 
 class AomTest extends TestCase
 {
@@ -37,5 +39,12 @@ class AomTest extends TestCase
 
         $this->assertFileExists(config_path('aom.php'));
         unlink(config_path('aom.php'));
+    }
+
+    public function test_the_routes_can_be_cached(): void
+    {
+        foreach (Route::getRoutes() as $route) {
+            $this->assertNull((new ReflectionFunction($route->getAction('uses')))->getClosureThis(), $route->uri());
+        }
     }
 }
