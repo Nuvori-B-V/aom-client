@@ -30,6 +30,12 @@ services:
 
 Use the port your app listens on inside the container.
 
+## Failed logins
+
+The package counts failed logins per minute and sends the counts to AOM with the health ping. It only sends the minute and the number, never usernames, email addresses, passwords or IP addresses. If AOM cannot be reached, the counts are kept for up to 60 minutes.
+
+It counts Laravel's `Illuminate\Auth\Events\Failed` event. Apps where users sign in through an external identity provider, such as Microsoft, report no failed logins: those happen at the provider. Attempts that the app's own rate limiter blocks are not counted either.
+
 ## Feedback button
 
 Add the include to your main layout, before `</body>`:

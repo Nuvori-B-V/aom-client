@@ -111,6 +111,7 @@ class HealthCheckTest extends TestCase
                 ['name' => 'exports', 'pending' => 1, 'oldest_pending_seconds' => 0],
             ],
             'failed_jobs' => 1,
+            'failed_logins' => [],
         ]);
     }
 
@@ -156,7 +157,7 @@ class HealthCheckTest extends TestCase
 
         app(HealthCheck::class)->send();
 
-        Http::assertSent(fn (Request $request) => $request->data() === ['queues' => [], 'failed_jobs' => 0]);
+        Http::assertSent(fn (Request $request) => $request->data() === ['queues' => [], 'failed_jobs' => 0, 'failed_logins' => []]);
     }
 
     public function test_a_broken_queue_still_sends_the_ping(): void
@@ -165,7 +166,7 @@ class HealthCheckTest extends TestCase
 
         app(HealthCheck::class)->send();
 
-        Http::assertSent(fn (Request $request) => $request->data() === ['queues' => [], 'failed_jobs' => null]);
+        Http::assertSent(fn (Request $request) => $request->data() === ['queues' => [], 'failed_jobs' => null, 'failed_logins' => []]);
     }
 
     public function test_a_failing_ping_never_breaks_the_scheduler(): void

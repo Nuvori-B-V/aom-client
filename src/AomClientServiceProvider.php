@@ -2,6 +2,7 @@
 
 namespace Nuvori\AomClient;
 
+use Illuminate\Auth\Events\Failed;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Http\Request;
@@ -24,6 +25,7 @@ class AomClientServiceProvider extends ServiceProvider
 
         $this->app->singleton(Aom::class);
         $this->app->singleton(ErrorCollector::class);
+        $this->app->singleton(FailedLogins::class);
         $this->app->singleton(DailyReport::class);
         $this->app->singleton(HealthCheck::class);
         $this->app->singleton(Feedback::class);
@@ -43,6 +45,7 @@ class AomClientServiceProvider extends ServiceProvider
 
         Event::listen(Looping::class, fn () => $this->app->make(HealthCheck::class)->beat(HealthCheck::QUEUE_HEARTBEAT));
         Event::listen(MessageLogged::class, fn (MessageLogged $event) => $this->app->make(ErrorCollector::class)->captureLog($event));
+        Event::listen(Failed::class, fn () => $this->app->make(FailedLogins::class)->record());
 
         if (class_exists(self::BACKUP_SUCCEEDED)) {
             Event::listen(self::BACKUP_SUCCEEDED, fn (object $event) => $this->app->make(DailyReport::class)->recordBackup(true, $event));
