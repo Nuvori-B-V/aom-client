@@ -6,6 +6,7 @@ use ArrayObject;
 use Illuminate\Auth\Events\Failed;
 use Illuminate\Auth\GenericUser;
 use Illuminate\Cache\Events\KeyWritten;
+use Illuminate\Cache\Events\RetrievingManyKeys;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
@@ -13,8 +14,11 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Sleep;
+use Nuvori\AomClient\FailedLogins;
 use Nuvori\AomClient\HealthCheck;
 use RuntimeException;
 
@@ -140,6 +144,97 @@ class FailedLoginsTest extends TestCase
         $this->assertSame('2026-12-16T10:45:00Z', $minutes[59]);
     }
 
+    public function test_a_login_added_to_a_sent_minute_sends_the_new_total(): void
+    {
+        $this->failLogins(40);
+        $this->travelTo('2026-12-16 10:42:00');
+        $this->assertSame([['minute' => '2026-12-16T09:41:00Z', 'count' => 40]], $this->send());
+
+        $this->travelTo('2026-12-16 10:41:59');
+        $this->failLogins(1);
+        $this->travelTo('2026-12-16 10:43:00');
+
+        $this->assertSame([['minute' => '2026-12-16T09:41:00Z', 'count' => 41]], $this->send());
+        $this->assertSame([], $this->send());
+    }
+
+    public function test_a_login_during_the_post_is_not_lost(): void
+    {
+        $this->failLogins(3);
+        $this->travel(1)->minutes();
+        $minutes = app(FailedLogins::class)->closedMinutes();
+
+        $this->travel(-1)->minutes();
+        $this->failLogins(1);
+        $this->travel(1)->minutes();
+        app(FailedLogins::class)->markSent($minutes);
+
+        $this->assertSame([['minute' => '2026-12-16T09:41:00Z', 'count' => 4]], $this->send());
+    }
+
+    public function test_at_most_60_minutes_are_sent_when_the_minute_changes_while_reading(): void
+    {
+        foreach (range(1, 61) as $ignored) {
+            $this->failLogins(1);
+            $this->travel(1)->minutes();
+        }
+
+        $this->travel(-1)->minutes();
+        Event::listen(RetrievingManyKeys::class, fn () => $this->travel(1)->minutes());
+
+        $this->assertCount(60, $this->send());
+    }
+
+    public function test_a_failed_login_does_not_wait_for_a_lock(): void
+    {
+        $lock = Cache::lock('aom:failed-logins:lock', 5);
+        $this->assertTrue($lock->get());
+        Sleep::fake();
+
+        $this->failLogins(2);
+        $this->travel(1)->minutes();
+
+        Sleep::assertNeverSlept();
+        $this->assertSame([['minute' => '2026-12-16T09:41:00Z', 'count' => 2]], $this->send());
+    }
+
+    public function test_the_file_cache_counts_too(): void
+    {
+        $path = sys_get_temp_dir().'/aom-failed-logins-'.uniqid();
+        config(['cache.default' => 'file', 'cache.stores.file' => ['driver' => 'file', 'path' => $path]]);
+
+        try {
+            $this->failLogins(3);
+            $this->travel(1)->minutes();
+
+            $this->assertSame([['minute' => '2026-12-16T09:41:00Z', 'count' => 3]], $this->send());
+            $this->assertSame([], $this->send());
+        } finally {
+            File::deleteDirectory($path);
+        }
+    }
+
+    public function test_the_database_cache_counts_too(): void
+    {
+        Schema::create('cache', function (Blueprint $table) {
+            $table->string('key')->primary();
+            $table->mediumText('value');
+            $table->integer('expiration');
+        });
+        Schema::create('cache_locks', function (Blueprint $table) {
+            $table->string('key')->primary();
+            $table->string('owner');
+            $table->integer('expiration');
+        });
+        config(['cache.default' => 'database', 'cache.stores.database' => ['driver' => 'database', 'table' => 'cache', 'connection' => null]]);
+
+        $this->failLogins(3);
+        $this->travel(1)->minutes();
+
+        $this->assertSame([['minute' => '2026-12-16T09:41:00Z', 'count' => 3]], $this->send());
+        $this->assertSame([], $this->send());
+    }
+
     public function test_without_an_install_token_nothing_is_counted_or_sent(): void
     {
         config(['aom.install_token' => null]);
@@ -175,7 +270,8 @@ class FailedLoginsTest extends TestCase
 
     public function test_a_broken_cache_never_breaks_the_login_or_the_health_ping(): void
     {
-        Cache::shouldReceive('lock')->twice()->andThrow(new RuntimeException('Cache is down'));
+        Cache::shouldReceive('getStore')->once()->andThrow(new RuntimeException('Cache is down'));
+        Cache::shouldReceive('many')->once()->andThrow(new RuntimeException('Cache is down'));
 
         $this->failLogins(1);
 

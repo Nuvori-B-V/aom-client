@@ -2,12 +2,18 @@
 
 namespace Nuvori\AomClient;
 
+use Carbon\CarbonInterface;
+use Illuminate\Cache\DatabaseStore;
+use Illuminate\Cache\FileStore;
+use Illuminate\Database\SQLiteConnection;
 use Illuminate\Support\Facades\Cache;
 use Throwable;
 
 class FailedLogins
 {
-    private const COUNTS = 'aom:failed-logins';
+    private const COUNT = 'aom:failed-logins:';
+
+    private const SENT = 'aom:failed-logins:sent';
 
     private const KEEP_MINUTES = 60;
 
@@ -18,19 +24,25 @@ class FailedLogins
         }
 
         try {
-            $this->locked(function () {
-                // Read the clock inside the lock, so the count of a closed minute can no longer change once it is sent.
-                $minute = $this->minute();
-                $counts = $this->counts();
-                $counts[$minute] = ($counts[$minute] ?? 0) + 1;
+            $key = self::COUNT.$this->minute(now());
+            $count = function () use ($key): void {
+                Cache::add($key, 0, $this->expiresAt());
+                Cache::increment($key);
+            };
 
-                $this->store($counts);
-            });
+            // Waiting is kept short, because an attack makes many logins fail at once and each one that waits keeps a
+            // PHP worker busy.
+            $this->needsLock()
+                ? Cache::lock('aom:failed-logins:lock', 5)->betweenBlockedAttemptsSleepFor(5)->block(1, $count)
+                : $count();
         } catch (Throwable) {
         }
     }
 
     /**
+     * The closed minutes AOM does not have yet. A login can still be added to a minute that was already sent, for example
+     * by a host whose clock runs behind. That minute is sent again with its new total, which replaces the old one in AOM.
+     *
      * @return list<array{minute: string, count: int}>
      */
     public function closedMinutes(): array
@@ -40,61 +52,65 @@ class FailedLogins
         }
 
         try {
-            return $this->locked(function (): array {
-                $counts = $this->counts();
-                unset($counts[$this->minute()]);
+            $now = now();
+            $minutes = array_map(fn (int $ago): string => $this->minute($now, $ago), range(self::KEEP_MINUTES, 1));
+            $counts = Cache::many(array_map(fn (string $minute): string => self::COUNT.$minute, $minutes));
+            $sent = Cache::get(self::SENT, []);
+            $closed = [];
 
-                return array_map(
-                    fn (string $minute, int $count): array => ['minute' => $minute, 'count' => $count],
-                    array_keys($counts),
-                    array_values($counts),
-                );
-            });
+            foreach ($minutes as $minute) {
+                $count = (int) ($counts[self::COUNT.$minute] ?? 0);
+
+                if ($count > ($sent[$minute] ?? 0)) {
+                    $closed[] = ['minute' => $minute, 'count' => $count];
+                }
+            }
+
+            return $closed;
         } catch (Throwable) {
             return [];
         }
     }
 
     /**
-     * @param  list<string>  $minutes
+     * @param  list<array{minute: string, count: int}>  $minutes
      */
-    public function forget(array $minutes): void
+    public function markSent(array $minutes): void
     {
         if ($minutes === []) {
             return;
         }
 
         try {
-            $this->locked(fn () => $this->store(array_diff_key($this->counts(), array_flip($minutes))));
+            $oldest = $this->minute(now(), self::KEEP_MINUTES);
+            $sent = array_filter(Cache::get(self::SENT, []), fn (string $minute): bool => $minute >= $oldest, ARRAY_FILTER_USE_KEY);
+
+            Cache::put(self::SENT, [...$sent, ...array_column($minutes, 'count', 'minute')], $this->expiresAt());
         } catch (Throwable) {
         }
     }
 
     /**
-     * @return array<string, int>
+     * Two increments at once lose a count in the file cache, which does not lock, and in SQLite, where one of them fails.
      */
-    private function counts(): array
+    private function needsLock(): bool
     {
-        $oldest = $this->minute(self::KEEP_MINUTES);
+        $store = Cache::getStore();
 
-        return array_filter(Cache::get(self::COUNTS, []), fn (string $minute) => $minute >= $oldest, ARRAY_FILTER_USE_KEY);
+        return $store instanceof FileStore
+            || ($store instanceof DatabaseStore && $store->getConnection() instanceof SQLiteConnection);
+    }
+
+    private function minute(CarbonInterface $now, int $ago = 0): string
+    {
+        return $now->copy()->utc()->subMinutes($ago)->startOfMinute()->toIso8601ZuluString();
     }
 
     /**
-     * @param  array<string, int>  $counts
+     * Longer than the minutes are sent, so a count never disappears before its last chance to be sent.
      */
-    private function store(array $counts): void
+    private function expiresAt(): CarbonInterface
     {
-        Cache::put(self::COUNTS, $counts, now()->addMinutes(self::KEEP_MINUTES));
-    }
-
-    private function minute(int $ago = 0): string
-    {
-        return now()->utc()->subMinutes($ago)->startOfMinute()->toIso8601ZuluString();
-    }
-
-    private function locked(callable $callback): mixed
-    {
-        return Cache::lock('aom:failed-logins:lock', 5)->block(2, $callback);
+        return now()->addMinutes(self::KEEP_MINUTES + 5);
     }
 }

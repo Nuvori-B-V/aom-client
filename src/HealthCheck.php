@@ -65,7 +65,7 @@ class HealthCheck
             $report = $this->report();
 
             if (app(Aom::class)->post('health', $report)?->successful()) {
-                app(FailedLogins::class)->forget(array_column($report['failed_logins'], 'minute'));
+                app(FailedLogins::class)->markSent($report['failed_logins']);
             }
         } catch (Throwable) {
             return;
