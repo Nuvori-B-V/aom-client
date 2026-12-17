@@ -21,7 +21,7 @@ jobs:
             laravel: '11.*'
           - php: '8.2'
             laravel: '12.*'
-          - php: '8.5'
+          - php: '8.6'
             laravel: '13.*'
     name: tests (PHP ${{ matrix.php }}, Laravel ${{ matrix.laravel }})
     steps:
