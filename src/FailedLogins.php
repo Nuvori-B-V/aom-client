@@ -30,10 +30,10 @@ class FailedLogins
                 Cache::increment($key);
             };
 
-            // Waiting is kept short, because an attack makes many logins fail at once and each one that waits keeps a
-            // PHP worker busy.
+            // The lock is tried once and the login is not counted when it is taken, because an attack makes many logins
+            // fail at once: waiting would keep PHP workers busy, and retrying would flood SQLite with lock writes.
             $this->needsLock()
-                ? Cache::lock('aom:failed-logins:lock', 5)->betweenBlockedAttemptsSleepFor(5)->block(1, $count)
+                ? Cache::lock('aom:failed-logins:lock', 5)->get($count)
                 : $count();
         } catch (Throwable) {
         }
