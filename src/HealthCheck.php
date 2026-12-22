@@ -62,14 +62,18 @@ class HealthCheck
     public function send(): void
     {
         try {
-            app(Aom::class)->post('health', $this->report());
+            $report = $this->report();
+
+            if (app(Aom::class)->post('health', $report)?->successful()) {
+                app(FailedLogins::class)->markSent($report['failed_logins']);
+            }
         } catch (Throwable) {
             return;
         }
     }
 
     /**
-     * @return array{queues: list<array{name: string, pending: int, oldest_pending_seconds: ?int}>, failed_jobs: ?int}
+     * @return array{queues: list<array{name: string, pending: int, oldest_pending_seconds: ?int}>, failed_jobs: ?int, failed_logins: list<array{minute: string, count: int}>}
      */
     public function report(): array
     {
@@ -87,7 +91,11 @@ class HealthCheck
             }
         }
 
-        return ['queues' => $queues, 'failed_jobs' => $this->failedJobs()];
+        return [
+            'queues' => $queues,
+            'failed_jobs' => $this->failedJobs(),
+            'failed_logins' => app(FailedLogins::class)->closedMinutes(),
+        ];
     }
 
     /**
