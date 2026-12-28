@@ -3,7 +3,7 @@
     const MARKER = 'data-aom-feedback';
     const MAX_SELECTOR_LENGTH = 500;
     const SCREENSHOT_QUALITY = 0.7;
-    const MEDIA = 'img, svg, canvas, video, iframe, object, embed, input, select, textarea, button, progress, meter, audio';
+    const MEDIA = 'img, svg, canvas, video, iframe, object, embed, input, select, textarea, progress, meter, audio';
     const XML_NAME = /^[A-Za-z_][\w.-]*$/;
     const UNAVAILABLE = 'Versturen lukt nu niet. Probeer het later opnieuw.';
     const ERRORS = {
@@ -119,7 +119,14 @@
         }
     };
 
-    const isTransparent = (color) => color === 'transparent' || color === 'rgba(0, 0, 0, 0)';
+    // The alpha is the fourth value in rgba(), and comes after a slash in notations such as oklab() and color().
+    const alphaOf = (color) => {
+        const alpha = color.match(/^rgba\(.*,([^,]+)\)$|\/([^)]+)\)$/);
+
+        return alpha === null ? Number(color !== 'transparent') : parseFloat(alpha[1] ?? alpha[2]) || 0;
+    };
+
+    const isTransparent = (color) => alphaOf(color) === 0;
 
     // A JPEG has no transparency, so a see-through color is mixed with everything behind it.
     const backgroundOf = (target) => {
@@ -144,7 +151,9 @@
     // Text for screen readers only is usually kept in a box of 1 by 1 pixel.
     const hasSize = ({ width, height }) => width > 1 && height > 1;
 
-    const hasText = (element) => Array.from(element.childNodes).some((node) => node.nodeType === Node.TEXT_NODE && node.data.trim() !== '');
+    const textsOf = (element) => Array.from(element.childNodes).filter((node) => node.nodeType === Node.TEXT_NODE && node.data.trim() !== '');
+
+    const hasText = (element) => textsOf(element).length > 0;
 
     const hasFrame = (element, style) => {
         const bordered = ['Top', 'Right', 'Bottom', 'Left'].some((side) => parseFloat(style[`border${side}Width`]) > 0 && !isTransparent(style[`border${side}Color`]));
@@ -152,26 +161,46 @@
         // Only an inset shadow falls inside the captured box. The click itself gives an element focus, so a focus ring
         // says nothing about its content.
         return bordered || (element !== document.activeElement && style.boxShadow.split(/,(?![^(]*\))/).some((shadow) => (
-            shadow.includes('inset') && !shadow.includes('rgba(0, 0, 0, 0)') && /[1-9]/.test(shadow.replace(/[\w-]+\([^)]*\)/, ''))
+            shadow.includes('inset') && !isTransparent(shadow.match(/[\w-]+\([^)]*\)/)?.[0] ?? '') && /[1-9]/.test(shadow.replace(/[\w-]+\([^)]*\)/, ''))
         )));
     };
 
-    // Icon fonts and many spinners are drawn with ::before or ::after.
-    const hasPseudo = (element) => ['::before', '::after'].some((pseudo) => {
+    const isInvisible = (style) => style.visibility !== 'visible' || parseFloat(style.opacity) === 0;
+
+    // The size of a pseudo-element with its padding and border, or NaN when it is inline and has no size of its own.
+    const lengthOf = (style, size, sides) => sides.reduce(
+        (total, side) => total + (style.boxSizing === 'border-box' ? 0 : parseFloat(style[`padding${side}`]) + parseFloat(style[`border${side}Width`])),
+        parseFloat(style[size]),
+    );
+
+    // Icon fonts and many spinners are drawn with ::before or ::after. So are dividers and underlines, which are not content.
+    const hasPseudo = (element, framed) => ['::before', '::after'].some((pseudo) => {
         const style = getComputedStyle(element, pseudo);
 
-        if (['none', 'normal'].includes(style.content) || style.display === 'none') {
+        if (['none', 'normal'].includes(style.content) || style.display === 'none' || isInvisible(style)) {
+            return false;
+        }
+
+        if (lengthOf(style, 'width', ['Left', 'Right']) <= 1 || lengthOf(style, 'height', ['Top', 'Bottom']) <= 1) {
             return false;
         }
 
         return !/^"\s*"$/.test(style.content)
             || !isTransparent(style.backgroundColor)
             || style.backgroundImage !== 'none'
-            || hasFrame(element, style);
+            || (framed && hasFrame(element, style));
     });
+
+    const hasSurface = (element, style) => !isTransparent(style.backgroundColor) || hasFrame(element, style);
 
     const paints = (element, overlay) => {
         const style = getComputedStyle(element);
+        // The color and lines of a table cell, and those of a box around an empty link, are not content.
+        const framed = !element.matches('td, th') && !(overlay && element.contains(overlay));
+
+        if (isInvisible(style)) {
+            return false;
+        }
 
         // Such an element has no box of its own, only its text or shadow root shows.
         if (style.display === 'contents') {
@@ -184,19 +213,54 @@
         return hasSize(element.getBoundingClientRect()) && (
             element.matches(MEDIA)
             || element.shadowRoot !== null
-            || !isTransparent(style.backgroundColor)
             || style.backgroundImage !== 'none'
             || hasText(element)
-            || hasPseudo(element)
-            // The lines of a table and the border of a box around an empty link are not content.
-            || (!element.matches('td, th') && !(overlay && element.contains(overlay)) && hasFrame(element, style))
+            // Such a frame on the picked element itself may be all it shows, such as the arrow of a dropdown.
+            || hasPseudo(element, framed || (element === overlay && !element.matches('td, th')))
+            || (framed && hasSurface(element, style))
         );
     };
 
-    const isBlank = (element, overlay = null) => ![element, ...element.querySelectorAll('*')].some((node) => paints(node, overlay));
+    // Nothing inside such an element shows, whatever its own size: it is see-through, or it cuts off all of its content.
+    const hidesContent = (element) => {
+        const style = getComputedStyle(element);
+        const { width, height } = element.getBoundingClientRect();
 
-    // An absolute element is laid out in its containing block, which may be further up than its parent.
-    const containerOf = (element) => (getComputedStyle(element).position === 'absolute' && element.offsetParent) || element.parentElement;
+        return parseFloat(style.opacity) === 0
+            || (style.display !== 'contents' && ((width <= 1 && style.overflowX !== 'visible') || (height <= 1 && style.overflowY !== 'visible')));
+    };
+
+    const hasContent = (element, overlay, accepts = () => true) => !hidesContent(element) && (
+        (paints(element, overlay) && accepts(element))
+        || Array.from(element.children).some((child) => hasContent(child, overlay, accepts))
+    );
+
+    const boxesOf = (element) => {
+        const texts = textsOf(element).map((text) => {
+            const range = document.createRange();
+            range.selectNodeContents(text);
+
+            return range.getBoundingClientRect();
+        });
+
+        return texts.length > 0 ? texts : [element.getBoundingClientRect()];
+    };
+
+    const overlaps = (element, box) => boxesOf(element).some((other) => hasSize({
+        width: Math.min(box.right, other.right) - Math.max(box.left, other.left),
+        height: Math.min(box.bottom, other.bottom) - Math.max(box.top, other.top),
+    }));
+
+    // A shape inside an SVG cannot be drawn on its own, so the whole SVG stands in for it. HTML inside an SVG can.
+    const drawable = (element) => (element instanceof SVGElement && element.closest('svg')) || element;
+
+    // An absolute element is laid out in its containing block, which may be further up than its parent. A fixed element
+    // is laid out in the window, so its parent says nothing about what is under it.
+    const containerOf = (element) => {
+        const { position } = getComputedStyle(element);
+
+        return position === 'fixed' ? null : drawable((position === 'absolute' && element.offsetParent) || element.parentElement);
+    };
 
     // An element with display: contents has no box to capture, so its parent stands in for it.
     const boxed = (element) => {
@@ -211,17 +275,22 @@
 
     // A row or card is often made clickable with an empty link on top of it. The picked element is then that link, while
     // the user means what is under it: the nearest container that has content.
-    // A shape inside an icon cannot be drawn on its own either, so that becomes the whole icon.
+    // The link may have a tint or border of its own, often only while the pointer is on it. It is then still an overlay if
+    // there is content right under it. Without that it is a shape in its own right, such as a color swatch.
     // A container larger than the window, such as the whole page, would become unreadable and is not used.
     const subjectOf = (picked) => {
-        const target = boxed(picked.closest('svg') ?? picked);
+        const target = boxed(drawable(picked));
+        const style = getComputedStyle(target);
+        const surfaced = !target.matches('td, th') && !isInvisible(style) && hasSurface(target, style);
 
-        if (!isBlank(target)) {
+        if (hasContent(target, target) || (surfaced && alphaOf(style.backgroundColor) * parseFloat(style.opacity) === 1)) {
             return target;
         }
 
         const area = ({ width, height }) => width * height;
-        const limit = Math.max(window.innerWidth * window.innerHeight, area(target.getBoundingClientRect()) * 1.1);
+        const targetBox = target.getBoundingClientRect();
+        const limit = Math.max(window.innerWidth * window.innerHeight, area(targetBox) * 1.1);
+        const accepts = (element) => !surfaced || overlaps(element, targetBox);
 
         for (let node = containerOf(target); node !== null && node !== document.body; node = containerOf(node)) {
             const box = node.getBoundingClientRect();
@@ -230,7 +299,7 @@
                 break;
             }
 
-            if (hasSize(box) && !isBlank(node, target)) {
+            if (hasSize(box) && hasContent(node, target, accepts)) {
                 return node;
             }
         }
