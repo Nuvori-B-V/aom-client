@@ -3,6 +3,7 @@
     const MARKER = 'data-aom-feedback';
     const MAX_SELECTOR_LENGTH = 500;
     const SCREENSHOT_QUALITY = 0.7;
+    const MAX_CONTAINER_ELEMENTS = 2000;
     const MEDIA = 'img, svg, canvas, video, iframe, object, embed, input, select, textarea, progress, meter, audio';
     const XML_NAME = /^[A-Za-z_][\w.-]*$/;
     const UNAVAILABLE = 'Versturen lukt nu niet. Probeer het later opnieuw.';
@@ -277,7 +278,9 @@
     // the user means what is under it: the nearest container that has content.
     // The link may have a tint or border of its own, often only while the pointer is on it. It is then still an overlay if
     // there is content right under it. Without that it is a shape in its own right, such as a color swatch.
-    // A container larger than the window, such as the whole page, would become unreadable and is not used.
+    // A container larger than the window, such as the whole page, would become unreadable and is not used. Neither is one
+    // with so many elements that the screenshot takes seconds, such as a long list, or one that is scrolled: the
+    // screenshot always starts at the top, so it would show other rows than the user sees.
     const subjectOf = (picked) => {
         const target = boxed(drawable(picked));
         const style = getComputedStyle(target);
@@ -290,12 +293,15 @@
         const area = ({ width, height }) => width * height;
         const targetBox = target.getBoundingClientRect();
         const limit = Math.max(window.innerWidth * window.innerHeight, area(targetBox) * 1.1);
-        const accepts = (element) => !surfaced || overlaps(element, targetBox);
+        // The background of a container is under everything in it. It only counts if the picked element covers most of it.
+        const isBackdrop = (element) => element.contains(target) && !hasText(element) && area(targetBox) < area(element.getBoundingClientRect()) / 2;
+        const accepts = (element) => !surfaced || (!isBackdrop(element) && overlaps(element, targetBox));
+        const isScrolled = (element) => element.scrollTop !== 0 || element.scrollLeft !== 0;
 
         for (let node = containerOf(target); node !== null && node !== document.body; node = containerOf(node)) {
             const box = node.getBoundingClientRect();
 
-            if (area(box) > limit) {
+            if (area(box) > limit || isScrolled(node) || node.querySelectorAll('*').length > MAX_CONTAINER_ELEMENTS) {
                 break;
             }
 
