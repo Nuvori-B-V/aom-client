@@ -4,7 +4,12 @@
     const MAX_SELECTOR_LENGTH = 500;
     const SCREENSHOT_QUALITY = 0.7;
     const MAX_CONTAINER_ELEMENTS = 2000;
-    const MEDIA = 'img, svg, canvas, video, iframe, object, embed, input, select, textarea, progress, meter, audio';
+    const FETCH_TIMEOUT = 5000;
+    const SCREENSHOT_TIMEOUT = 20000;
+    const BLANK_EDGE = 6;
+    const BLANK_TOLERANCE = 8;
+    const PICK_HINT = 'Klik op het onderdeel waar je feedback over hebt. Esc om te stoppen.';
+    const BUSY_HINT = 'Schermafbeelding maken... Esc om te stoppen.';
     const XML_NAME = /^[A-Za-z_][\w.-]*$/;
     const UNAVAILABLE = 'Versturen lukt nu niet. Probeer het later opnieuw.';
     const ERRORS = {
@@ -37,8 +42,9 @@
     const launcher = create('button', 'aom-fb-launcher', 'Feedback');
     launcher.type = 'button';
     launcher.prepend(icon('aom-fb-icon', CHAT_ICON));
-    const hint = create('div', 'aom-fb-hint', 'Klik op het onderdeel waar je feedback over hebt. Esc om te stoppen.');
-    hint.prepend(icon('aom-fb-icon', CURSOR_ICON));
+    const hint = create('div', 'aom-fb-hint');
+    const hintText = create('span', '', PICK_HINT);
+    hint.append(icon('aom-fb-icon', CURSOR_ICON), hintText);
     const highlight = create('div', 'aom-fb-highlight');
     const dialog = create('dialog', 'aom-fb-dialog');
     const content = create('div', 'aom-fb-body');
@@ -77,6 +83,10 @@
     let selector = '';
     let screenshot = '';
     let sent = false;
+    let attempt = 0;
+    let capturing = false;
+    let captures = 0;
+    let serialize = null;
 
     const show = (node, visible) => {
         node.style.display = visible ? '' : 'none';
@@ -120,137 +130,106 @@
         }
     };
 
-    // The alpha is the fourth value in rgba(), and comes after a slash in notations such as oklab() and color().
-    const alphaOf = (color) => {
-        const alpha = color.match(/^rgba\(.*,([^,]+)\)$|\/([^)]+)\)$/);
+    // The red, green, blue and alpha of a computed color, from 0 to 1. Notations such as oklch() are converted by the browser.
+    const channelsOf = (color) => {
+        const numbers = (text) => (text.match(/-?[\d.]+(?:e-?\d+)?/g) ?? []).map(Number);
 
-        return alpha === null ? Number(color !== 'transparent') : parseFloat(alpha[1] ?? alpha[2]) || 0;
+        if (color.startsWith('rgb')) {
+            const [red, green, blue, alpha = 1] = numbers(color);
+
+            return [red / 255, green / 255, blue / 255, alpha];
+        }
+
+        highlight.style.color = `color-mix(in srgb, ${color}, ${color})`;
+        const [red, green, blue, alpha = 1] = numbers(getComputedStyle(highlight).color);
+
+        return [red, green, blue, alpha];
     };
 
-    const isTransparent = (color) => alphaOf(color) === 0;
+    const isDarkPage = () => {
+        let brightness = 1;
 
-    // A JPEG has no transparency, so a see-through color is mixed with everything behind it.
-    const backgroundOf = (target) => {
+        for (const element of [document.documentElement, document.body]) {
+            const [red, green, blue, alpha] = channelsOf(getComputedStyle(element).backgroundColor);
+            brightness = alpha * (0.299 * red + 0.587 * green + 0.114 * blue) + (1 - alpha) * brightness;
+        }
+
+        return brightness < 0.5;
+    };
+
+    // The library cannot draw attribute names that are not valid in XML, such as @click. Captures can overlap when one is
+    // stopped and the next one starts, so only the last one puts the original function back.
+    const withXmlAttributes = async (callback) => {
+        if (captures++ === 0) {
+            const original = XMLSerializer.prototype.serializeToString;
+            serialize = original;
+
+            XMLSerializer.prototype.serializeToString = function (node) {
+                if (node instanceof Element && !node.isConnected) {
+                    stripNonXmlAttributes(node);
+                }
+
+                return original.call(this, node);
+            };
+        }
+
+        try {
+            return await callback();
+        } finally {
+            if (--captures === 0) {
+                XMLSerializer.prototype.serializeToString = serialize;
+            }
+        }
+    };
+
+    // The library fills in the image itself. The sources of a picture would only load again, without a time limit.
+    const isDrawn = (node) => !(node instanceof Element && node.hasAttribute(MARKER))
+        && !(node instanceof HTMLSourceElement && node.parentElement instanceof HTMLPictureElement);
+
+    // A JPEG has no transparency, so the backgrounds behind the element are drawn first.
+    const capture = async (target) => {
+        const { width, height } = target.getBoundingClientRect();
         const colors = [];
 
-        for (let node = target; node instanceof Element; node = node.parentElement) {
+        for (let node = target.parentElement; node !== null; node = node.parentElement) {
             colors.unshift(getComputedStyle(node).backgroundColor);
         }
 
-        const context = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+        const drawing = await withXmlAttributes(() => window.htmlToImage.toCanvas(target, {
+            // Read again for every fetch, so the time spent on copying a large element does not count.
+            fetchRequestInit: {
+                get signal() {
+                    return AbortSignal.timeout(FETCH_TIMEOUT);
+                },
+            },
+            filter: isDrawn,
+            height: Math.ceil(height),
+            onImageErrorHandler: () => {},
+            pixelRatio: 1,
+            style: { margin: '0' },
+            width: Math.ceil(width),
+        }));
+
+        const canvas = Object.assign(document.createElement('canvas'), { width: drawing.width, height: drawing.height });
+        const context = canvas.getContext('2d');
 
         for (const color of ['#fff', ...colors]) {
             context.fillStyle = color;
-            context.fillRect(0, 0, 1, 1);
+            context.fillRect(0, 0, canvas.width, canvas.height);
         }
 
-        const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+        context.drawImage(drawing, 0, 0);
 
-        return `rgb(${red}, ${green}, ${blue})`;
+        return canvas;
     };
 
-    // Text for screen readers only is usually kept in a box of 1 by 1 pixel.
-    const hasSize = ({ width, height }) => width > 1 && height > 1;
+    // One even color shows nothing. The edge does not count: an empty link can have a border or focus ring.
+    const isBlank = (canvas) => {
+        const [left, top] = [canvas.width, canvas.height].map((size) => Math.min(BLANK_EDGE, Math.floor(size / 4)));
+        const { data } = canvas.getContext('2d').getImageData(left, top, canvas.width - 2 * left, canvas.height - 2 * top);
 
-    const textsOf = (element) => Array.from(element.childNodes).filter((node) => node.nodeType === Node.TEXT_NODE && node.data.trim() !== '');
-
-    const hasText = (element) => textsOf(element).length > 0;
-
-    const hasFrame = (element, style) => {
-        const bordered = ['Top', 'Right', 'Bottom', 'Left'].some((side) => parseFloat(style[`border${side}Width`]) > 0 && !isTransparent(style[`border${side}Color`]));
-
-        // Only an inset shadow falls inside the captured box. The click itself gives an element focus, so a focus ring
-        // says nothing about its content.
-        return bordered || (element !== document.activeElement && style.boxShadow.split(/,(?![^(]*\))/).some((shadow) => (
-            shadow.includes('inset') && !isTransparent(shadow.match(/[\w-]+\([^)]*\)/)?.[0] ?? '') && /[1-9]/.test(shadow.replace(/[\w-]+\([^)]*\)/, ''))
-        )));
+        return data.every((value, index) => Math.abs(value - data[index % 4]) <= BLANK_TOLERANCE);
     };
-
-    const isInvisible = (style) => style.visibility !== 'visible' || parseFloat(style.opacity) === 0;
-
-    // The size of a pseudo-element with its padding and border, or NaN when it is inline and has no size of its own.
-    const lengthOf = (style, size, sides) => sides.reduce(
-        (total, side) => total + (style.boxSizing === 'border-box' ? 0 : parseFloat(style[`padding${side}`]) + parseFloat(style[`border${side}Width`])),
-        parseFloat(style[size]),
-    );
-
-    // Icon fonts and many spinners are drawn with ::before or ::after. So are dividers and underlines, which are not content.
-    const hasPseudo = (element, framed) => ['::before', '::after'].some((pseudo) => {
-        const style = getComputedStyle(element, pseudo);
-
-        if (['none', 'normal'].includes(style.content) || style.display === 'none' || isInvisible(style)) {
-            return false;
-        }
-
-        if (lengthOf(style, 'width', ['Left', 'Right']) <= 1 || lengthOf(style, 'height', ['Top', 'Bottom']) <= 1) {
-            return false;
-        }
-
-        return !/^"\s*"$/.test(style.content)
-            || !isTransparent(style.backgroundColor)
-            || style.backgroundImage !== 'none'
-            || (framed && hasFrame(element, style));
-    });
-
-    const hasSurface = (element, style) => !isTransparent(style.backgroundColor) || hasFrame(element, style);
-
-    const paints = (element, overlay) => {
-        const style = getComputedStyle(element);
-        // The color and lines of a table cell, and those of a box around an empty link, are not content.
-        const framed = !element.matches('td, th') && !(overlay && element.contains(overlay));
-
-        if (isInvisible(style)) {
-            return false;
-        }
-
-        // Such an element has no box of its own, only its text or shadow root shows.
-        if (style.display === 'contents') {
-            const range = document.createRange();
-            range.selectNodeContents(element);
-
-            return element.shadowRoot !== null || (hasText(element) && hasSize(range.getBoundingClientRect()));
-        }
-
-        return hasSize(element.getBoundingClientRect()) && (
-            element.matches(MEDIA)
-            || element.shadowRoot !== null
-            || style.backgroundImage !== 'none'
-            || hasText(element)
-            // Such a frame on the picked element itself may be all it shows, such as the arrow of a dropdown.
-            || hasPseudo(element, framed || (element === overlay && !element.matches('td, th')))
-            || (framed && hasSurface(element, style))
-        );
-    };
-
-    // Nothing inside such an element shows, whatever its own size: it is see-through, or it cuts off all of its content.
-    const hidesContent = (element) => {
-        const style = getComputedStyle(element);
-        const { width, height } = element.getBoundingClientRect();
-
-        return parseFloat(style.opacity) === 0
-            || (style.display !== 'contents' && ((width <= 1 && style.overflowX !== 'visible') || (height <= 1 && style.overflowY !== 'visible')));
-    };
-
-    const hasContent = (element, overlay, accepts = () => true) => !hidesContent(element) && (
-        (paints(element, overlay) && accepts(element))
-        || Array.from(element.children).some((child) => hasContent(child, overlay, accepts))
-    );
-
-    const boxesOf = (element) => {
-        const texts = textsOf(element).map((text) => {
-            const range = document.createRange();
-            range.selectNodeContents(text);
-
-            return range.getBoundingClientRect();
-        });
-
-        return texts.length > 0 ? texts : [element.getBoundingClientRect()];
-    };
-
-    const overlaps = (element, box) => boxesOf(element).some((other) => hasSize({
-        width: Math.min(box.right, other.right) - Math.max(box.left, other.left),
-        height: Math.min(box.bottom, other.bottom) - Math.max(box.top, other.top),
-    }));
 
     // A shape inside an SVG cannot be drawn on its own, so the whole SVG stands in for it. HTML inside an SVG can.
     const drawable = (element) => (element instanceof SVGElement && element.closest('svg')) || element;
@@ -263,90 +242,57 @@
         return position === 'fixed' ? null : drawable((position === 'absolute' && element.offsetParent) || element.parentElement);
     };
 
-    // An element with display: contents has no box to capture, so its parent stands in for it.
-    const boxed = (element) => {
-        let node = element;
+    const areaOf = (element) => {
+        const { width, height } = element.getBoundingClientRect();
 
-        while (getComputedStyle(node).display === 'contents' && node.parentElement !== null) {
-            node = node.parentElement;
-        }
-
-        return node;
+        return width * height;
     };
 
-    // A row or card is often made clickable with an empty link on top of it. The picked element is then that link, while
-    // the user means what is under it: the nearest container that has content.
-    // The link may have a tint or border of its own, often only while the pointer is on it. It is then still an overlay if
-    // there is content right under it. Without that it is a shape in its own right, such as a color swatch.
-    // A container larger than the window, such as the whole page, would become unreadable and is not used. Neither is one
-    // with so many elements that the screenshot takes seconds, such as a long list, or one that is scrolled: the
-    // screenshot always starts at the top, so it would show other rows than the user sees.
-    const subjectOf = (picked) => {
-        const target = boxed(drawable(picked));
-        const style = getComputedStyle(target);
-        const surfaced = !target.matches('td, th') && !isInvisible(style) && hasSurface(target, style);
+    const isScrolled = (element) => (element.scrollTop !== 0 || element.scrollLeft !== 0) && !(element instanceof HTMLInputElement);
 
-        if (hasContent(target, target) || (surfaced && alphaOf(style.backgroundColor) * parseFloat(style.opacity) === 1)) {
-            return target;
-        }
+    // A container larger than the window would become unreadable, and one with very many elements takes seconds. The
+    // library draws scrolled content from the top, so it would show other rows than the user sees.
+    const isSuitable = (container, limit) => {
+        const elements = Array.from(container.querySelectorAll('*'));
 
-        const area = ({ width, height }) => width * height;
-        const targetBox = target.getBoundingClientRect();
-        const limit = Math.max(window.innerWidth * window.innerHeight, area(targetBox) * 1.1);
-        // The background of a container is under everything in it. It only counts if the picked element covers most of it.
-        const isBackdrop = (element) => element.contains(target) && !hasText(element) && area(targetBox) < area(element.getBoundingClientRect()) / 2;
-        const accepts = (element) => !surfaced || (!isBackdrop(element) && overlaps(element, targetBox));
-        const isScrolled = (element) => element.scrollTop !== 0 || element.scrollLeft !== 0;
+        return areaOf(container) <= limit && elements.length <= MAX_CONTAINER_ELEMENTS && ![container, ...elements].some(isScrolled);
+    };
 
-        for (let node = containerOf(target); node !== null && node !== document.body; node = containerOf(node)) {
-            const box = node.getBoundingClientRect();
+    // A row or card is often made clickable with an empty link on top of it. The user then means what is under the link.
+    // So when the screenshot of the picked element shows nothing, the nearest container that does show something is used.
+    const screenshotOf = async (picked, isStopped) => {
+        const target = drawable(picked);
+        const limit = Math.max(window.innerWidth * window.innerHeight, areaOf(target) * 1.1);
+        let fallback = '';
 
-            if (area(box) > limit || isScrolled(node) || node.querySelectorAll('*').length > MAX_CONTAINER_ELEMENTS) {
+        for (let node = target; node !== null && (node === target || (node !== document.body && isSuitable(node, limit))); node = containerOf(node)) {
+            const { width, height } = node.getBoundingClientRect();
+
+            // An element with display: contents has no box, and text for screen readers only is kept in one of 1 by 1 pixel.
+            if (width <= 1 || height <= 1) {
+                continue;
+            }
+
+            if (isStopped()) {
                 break;
             }
 
-            if (hasSize(box) && hasContent(node, target, accepts)) {
-                return node;
-            }
-        }
+            const canvas = await capture(node).catch(() => null);
 
-        return target;
-    };
-
-    const isDark = (color) => {
-        const [red, green, blue] = (color.match(/[\d.]+/g) ?? [255, 255, 255]).map(Number);
-
-        return 0.299 * red + 0.587 * green + 0.114 * blue < 128;
-    };
-
-    const capture = async (target) => {
-        const { width, height } = target.getBoundingClientRect();
-        const serialize = XMLSerializer.prototype.serializeToString;
-
-        XMLSerializer.prototype.serializeToString = function (node) {
-            if (node instanceof Element && !node.isConnected) {
-                stripNonXmlAttributes(node);
+            if (canvas === null) {
+                continue;
             }
 
-            return serialize.call(this, node);
-        };
+            const image = canvas.toDataURL('image/jpeg', SCREENSHOT_QUALITY);
 
-        try {
-            return await window.htmlToImage.toJpeg(target, {
-                backgroundColor: backgroundOf(target),
-                filter: (node) => !(node instanceof Element && node.hasAttribute(MARKER)),
-                height: Math.ceil(height),
-                onImageErrorHandler: () => {},
-                pixelRatio: 1,
-                quality: SCREENSHOT_QUALITY,
-                style: { margin: '0' },
-                width: Math.ceil(width),
-            });
-        } catch {
-            return '';
-        } finally {
-            XMLSerializer.prototype.serializeToString = serialize;
+            if (!isBlank(canvas)) {
+                return image;
+            }
+
+            fallback ||= image;
         }
+
+        return fallback;
     };
 
     const csrfHeaders = () => {
@@ -363,6 +309,10 @@
     };
 
     const onPointerMove = (event) => {
+        if (capturing) {
+            return;
+        }
+
         const target = pickable(event.target);
         show(highlight, target !== null);
 
@@ -381,7 +331,10 @@
 
         event.preventDefault();
         event.stopImmediatePropagation();
-        choose(target);
+
+        if (!capturing) {
+            choose(target);
+        }
     };
 
     const onKeydown = (event) => {
@@ -399,25 +352,53 @@
     };
 
     const startPicking = () => {
+        hintText.textContent = PICK_HINT;
         show(hint, true);
         listen(true);
     };
 
     const stopPicking = () => {
+        attempt++;
+        capturing = false;
+        launcher.disabled = false;
         listen(false);
         show(hint, false);
         show(highlight, false);
     };
 
+    // Clicks stay blocked until the dialog opens, so an impatient second click does not follow the link.
+    const startCapturing = () => {
+        capturing = true;
+        launcher.disabled = true;
+        hintText.textContent = BUSY_HINT;
+        show(highlight, false);
+
+        // Gives the browser time to show the hint before the capture keeps it busy.
+        return new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)));
+    };
+
     const choose = async (target) => {
+        const current = ++attempt;
+        const isStopped = () => current !== attempt;
+        const chosen = describe(target);
+        await startCapturing();
+        const image = await Promise.race([
+            screenshotOf(target, isStopped).catch(() => ''),
+            new Promise((resolve) => setTimeout(resolve, SCREENSHOT_TIMEOUT, '')),
+        ]);
+
+        if (isStopped()) {
+            return;
+        }
+
         stopPicking();
-        selector = describe(target);
-        screenshot = await capture(subjectOf(target));
+        selector = chosen;
+        screenshot = image;
         preview.src = screenshot;
         message.value = '';
         error.textContent = '';
         showSent(false);
-        dialog.classList.toggle('aom-fb-dialog-dark', isDark(backgroundOf(document.body)));
+        dialog.classList.toggle('aom-fb-dialog-dark', isDarkPage());
         dialog.showModal();
         message.focus();
     };
