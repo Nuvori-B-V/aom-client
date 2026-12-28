@@ -3,6 +3,7 @@
     const MARKER = 'data-aom-feedback';
     const MAX_SELECTOR_LENGTH = 500;
     const SCREENSHOT_QUALITY = 0.7;
+    const MEDIA = 'img, svg, canvas, video, iframe, object, embed, input, select, textarea, button';
     const XML_NAME = /^[A-Za-z_][\w.-]*$/;
     const UNAVAILABLE = 'Versturen lukt nu niet. Probeer het later opnieuw.';
     const ERRORS = {
@@ -118,16 +119,63 @@
         }
     };
 
+    const isTransparent = (color) => color === 'transparent' || color === 'rgba(0, 0, 0, 0)';
+
     const backgroundOf = (target) => {
         for (let node = target; node instanceof Element; node = node.parentElement) {
             const color = getComputedStyle(node).backgroundColor;
 
-            if (color !== 'transparent' && color !== 'rgba(0, 0, 0, 0)') {
+            if (!isTransparent(color)) {
                 return color;
             }
         }
 
         return '#fff';
+    };
+
+    const paints = (element) => {
+        const { width, height } = element.getBoundingClientRect();
+
+        // Text for screen readers only is usually kept in a box of 1 by 1 pixel.
+        if (width <= 1 || height <= 1) {
+            return false;
+        }
+
+        const { backgroundColor, backgroundImage } = getComputedStyle(element);
+
+        return element.matches(MEDIA)
+            || !isTransparent(backgroundColor)
+            || backgroundImage !== 'none'
+            || Array.from(element.childNodes).some((node) => node.nodeType === Node.TEXT_NODE && node.data.trim() !== '');
+    };
+
+    const isBlank = (element) => ![element, ...element.querySelectorAll('*')].some(paints);
+
+    const covers = (element, area) => {
+        const rect = element.getBoundingClientRect();
+
+        return rect.left <= area.left + 1 && rect.top <= area.top + 1 && rect.right >= area.right - 1 && rect.bottom >= area.bottom - 1;
+    };
+
+    // A row or card is often made clickable with an empty link on top of it. The picked element is then that link, while
+    // the user means what is under it: the nearest ancestor that has content and is at least as large.
+    // A shape inside an icon cannot be drawn on its own either, so that becomes the whole icon.
+    const subjectOf = (picked) => {
+        const target = picked.closest('svg') ?? picked;
+
+        if (!isBlank(target)) {
+            return target;
+        }
+
+        const area = target.getBoundingClientRect();
+
+        for (let node = target.parentElement; node !== null && node !== document.body; node = node.parentElement) {
+            if (covers(node, area) && !isBlank(node)) {
+                return node;
+            }
+        }
+
+        return target;
     };
 
     const isDark = (color) => {
@@ -229,7 +277,7 @@
     const choose = async (target) => {
         stopPicking();
         selector = describe(target);
-        screenshot = await capture(target);
+        screenshot = await capture(subjectOf(target));
         preview.src = screenshot;
         message.value = '';
         error.textContent = '';
