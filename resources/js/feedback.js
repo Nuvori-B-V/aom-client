@@ -3,7 +3,7 @@
     const MARKER = 'data-aom-feedback';
     const MAX_SELECTOR_LENGTH = 500;
     const SCREENSHOT_QUALITY = 0.7;
-    const MEDIA = 'img, svg, canvas, video, iframe, object, embed, input, select, textarea, button';
+    const MEDIA = 'img, svg, canvas, video, iframe, object, embed, input, select, textarea, button, progress, meter, audio';
     const XML_NAME = /^[A-Za-z_][\w.-]*$/;
     const UNAVAILABLE = 'Versturen lukt nu niet. Probeer het later opnieuw.';
     const ERRORS = {
@@ -121,56 +121,116 @@
 
     const isTransparent = (color) => color === 'transparent' || color === 'rgba(0, 0, 0, 0)';
 
+    // A JPEG has no transparency, so a see-through color is mixed with everything behind it.
     const backgroundOf = (target) => {
-        for (let node = target; node instanceof Element; node = node.parentElement) {
-            const color = getComputedStyle(node).backgroundColor;
+        const colors = [];
 
-            if (!isTransparent(color)) {
-                return color;
-            }
+        for (let node = target; node instanceof Element; node = node.parentElement) {
+            colors.unshift(getComputedStyle(node).backgroundColor);
         }
 
-        return '#fff';
+        const context = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+
+        for (const color of ['#fff', ...colors]) {
+            context.fillStyle = color;
+            context.fillRect(0, 0, 1, 1);
+        }
+
+        const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+
+        return `rgb(${red}, ${green}, ${blue})`;
     };
 
-    const paints = (element) => {
-        const { width, height } = element.getBoundingClientRect();
+    // Text for screen readers only is usually kept in a box of 1 by 1 pixel.
+    const hasSize = ({ width, height }) => width > 1 && height > 1;
 
-        // Text for screen readers only is usually kept in a box of 1 by 1 pixel.
-        if (width <= 1 || height <= 1) {
+    const hasText = (element) => Array.from(element.childNodes).some((node) => node.nodeType === Node.TEXT_NODE && node.data.trim() !== '');
+
+    const hasFrame = (element, style) => {
+        const bordered = ['Top', 'Right', 'Bottom', 'Left'].some((side) => parseFloat(style[`border${side}Width`]) > 0 && !isTransparent(style[`border${side}Color`]));
+
+        // Only an inset shadow falls inside the captured box. The click itself gives an element focus, so a focus ring
+        // says nothing about its content.
+        return bordered || (element !== document.activeElement && style.boxShadow.split(/,(?![^(]*\))/).some((shadow) => (
+            shadow.includes('inset') && !shadow.includes('rgba(0, 0, 0, 0)') && /[1-9]/.test(shadow.replace(/[\w-]+\([^)]*\)/, ''))
+        )));
+    };
+
+    // Icon fonts and many spinners are drawn with ::before or ::after.
+    const hasPseudo = (element) => ['::before', '::after'].some((pseudo) => {
+        const style = getComputedStyle(element, pseudo);
+
+        if (['none', 'normal'].includes(style.content) || style.display === 'none') {
             return false;
         }
 
-        const { backgroundColor, backgroundImage } = getComputedStyle(element);
+        return !/^"\s*"$/.test(style.content)
+            || !isTransparent(style.backgroundColor)
+            || style.backgroundImage !== 'none'
+            || hasFrame(element, style);
+    });
 
-        return element.matches(MEDIA)
-            || !isTransparent(backgroundColor)
-            || backgroundImage !== 'none'
-            || Array.from(element.childNodes).some((node) => node.nodeType === Node.TEXT_NODE && node.data.trim() !== '');
+    const paints = (element, overlay) => {
+        const style = getComputedStyle(element);
+
+        // Such an element has no box of its own, only its text or shadow root shows.
+        if (style.display === 'contents') {
+            const range = document.createRange();
+            range.selectNodeContents(element);
+
+            return element.shadowRoot !== null || (hasText(element) && hasSize(range.getBoundingClientRect()));
+        }
+
+        return hasSize(element.getBoundingClientRect()) && (
+            element.matches(MEDIA)
+            || element.shadowRoot !== null
+            || !isTransparent(style.backgroundColor)
+            || style.backgroundImage !== 'none'
+            || hasText(element)
+            || hasPseudo(element)
+            // The lines of a table and the border of a box around an empty link are not content.
+            || (!element.matches('td, th') && !(overlay && element.contains(overlay)) && hasFrame(element, style))
+        );
     };
 
-    const isBlank = (element) => ![element, ...element.querySelectorAll('*')].some(paints);
+    const isBlank = (element, overlay = null) => ![element, ...element.querySelectorAll('*')].some((node) => paints(node, overlay));
 
-    const covers = (element, area) => {
-        const rect = element.getBoundingClientRect();
+    // An absolute element is laid out in its containing block, which may be further up than its parent.
+    const containerOf = (element) => (getComputedStyle(element).position === 'absolute' && element.offsetParent) || element.parentElement;
 
-        return rect.left <= area.left + 1 && rect.top <= area.top + 1 && rect.right >= area.right - 1 && rect.bottom >= area.bottom - 1;
+    // An element with display: contents has no box to capture, so its parent stands in for it.
+    const boxed = (element) => {
+        let node = element;
+
+        while (getComputedStyle(node).display === 'contents' && node.parentElement !== null) {
+            node = node.parentElement;
+        }
+
+        return node;
     };
 
     // A row or card is often made clickable with an empty link on top of it. The picked element is then that link, while
-    // the user means what is under it: the nearest ancestor that has content and is at least as large.
+    // the user means what is under it: the nearest container that has content.
     // A shape inside an icon cannot be drawn on its own either, so that becomes the whole icon.
+    // A container larger than the window, such as the whole page, would become unreadable and is not used.
     const subjectOf = (picked) => {
-        const target = picked.closest('svg') ?? picked;
+        const target = boxed(picked.closest('svg') ?? picked);
 
         if (!isBlank(target)) {
             return target;
         }
 
-        const area = target.getBoundingClientRect();
+        const area = ({ width, height }) => width * height;
+        const limit = Math.max(window.innerWidth * window.innerHeight, area(target.getBoundingClientRect()) * 1.1);
 
-        for (let node = target.parentElement; node !== null && node !== document.body; node = node.parentElement) {
-            if (covers(node, area) && !isBlank(node)) {
+        for (let node = containerOf(target); node !== null && node !== document.body; node = containerOf(node)) {
+            const box = node.getBoundingClientRect();
+
+            if (area(box) > limit) {
+                break;
+            }
+
+            if (hasSize(box) && !isBlank(node, target)) {
                 return node;
             }
         }
