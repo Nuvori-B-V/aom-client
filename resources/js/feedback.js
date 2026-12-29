@@ -3,6 +3,13 @@
     const MARKER = 'data-aom-feedback';
     const MAX_SELECTOR_LENGTH = 500;
     const SCREENSHOT_QUALITY = 0.7;
+    const MAX_CONTAINER_ELEMENTS = 2000;
+    const FETCH_TIMEOUT = 5000;
+    const SCREENSHOT_TIMEOUT = 20000;
+    const BLANK_EDGE = 6;
+    const BLANK_TOLERANCE = 8;
+    const PICK_HINT = 'Klik op het onderdeel waar je feedback over hebt. Esc om te stoppen.';
+    const BUSY_HINT = 'Schermafbeelding maken... Esc om te stoppen.';
     const XML_NAME = /^[A-Za-z_][\w.-]*$/;
     const UNAVAILABLE = 'Versturen lukt nu niet. Probeer het later opnieuw.';
     const ERRORS = {
@@ -35,8 +42,9 @@
     const launcher = create('button', 'aom-fb-launcher', 'Feedback');
     launcher.type = 'button';
     launcher.prepend(icon('aom-fb-icon', CHAT_ICON));
-    const hint = create('div', 'aom-fb-hint', 'Klik op het onderdeel waar je feedback over hebt. Esc om te stoppen.');
-    hint.prepend(icon('aom-fb-icon', CURSOR_ICON));
+    const hint = create('div', 'aom-fb-hint');
+    const hintText = create('span', '', PICK_HINT);
+    hint.append(icon('aom-fb-icon', CURSOR_ICON), hintText);
     const highlight = create('div', 'aom-fb-highlight');
     const dialog = create('dialog', 'aom-fb-dialog');
     const content = create('div', 'aom-fb-body');
@@ -75,6 +83,10 @@
     let selector = '';
     let screenshot = '';
     let sent = false;
+    let attempt = 0;
+    let capturing = false;
+    let captures = 0;
+    let serialize = null;
 
     const show = (node, visible) => {
         node.style.display = visible ? '' : 'none';
@@ -118,52 +130,169 @@
         }
     };
 
-    const backgroundOf = (target) => {
-        for (let node = target; node instanceof Element; node = node.parentElement) {
-            const color = getComputedStyle(node).backgroundColor;
+    // The red, green, blue and alpha of a computed color, from 0 to 1. Notations such as oklch() are converted by the browser.
+    const channelsOf = (color) => {
+        const numbers = (text) => (text.match(/-?[\d.]+(?:e-?\d+)?/g) ?? []).map(Number);
 
-            if (color !== 'transparent' && color !== 'rgba(0, 0, 0, 0)') {
-                return color;
-            }
+        if (color.startsWith('rgb')) {
+            const [red, green, blue, alpha = 1] = numbers(color);
+
+            return [red / 255, green / 255, blue / 255, alpha];
         }
 
-        return '#fff';
+        highlight.style.color = `color-mix(in srgb, ${color}, ${color})`;
+        const [red, green, blue, alpha = 1] = numbers(getComputedStyle(highlight).color);
+
+        return [red, green, blue, alpha];
     };
 
-    const isDark = (color) => {
-        const [red, green, blue] = (color.match(/[\d.]+/g) ?? [255, 255, 255]).map(Number);
+    const isDarkPage = () => {
+        let brightness = 1;
 
-        return 0.299 * red + 0.587 * green + 0.114 * blue < 128;
+        for (const element of [document.documentElement, document.body]) {
+            const [red, green, blue, alpha] = channelsOf(getComputedStyle(element).backgroundColor);
+            brightness = alpha * (0.299 * red + 0.587 * green + 0.114 * blue) + (1 - alpha) * brightness;
+        }
+
+        return brightness < 0.5;
     };
 
-    const capture = async (target) => {
-        const { width, height } = target.getBoundingClientRect();
-        const serialize = XMLSerializer.prototype.serializeToString;
+    // The library cannot draw attribute names that are not valid in XML, such as @click. Captures can overlap when one is
+    // stopped and the next one starts, so only the last one puts the original function back.
+    const withXmlAttributes = async (callback) => {
+        if (captures++ === 0) {
+            const original = XMLSerializer.prototype.serializeToString;
+            serialize = original;
 
-        XMLSerializer.prototype.serializeToString = function (node) {
-            if (node instanceof Element && !node.isConnected) {
-                stripNonXmlAttributes(node);
-            }
+            XMLSerializer.prototype.serializeToString = function (node) {
+                if (node instanceof Element && !node.isConnected) {
+                    stripNonXmlAttributes(node);
+                }
 
-            return serialize.call(this, node);
-        };
+                return original.call(this, node);
+            };
+        }
 
         try {
-            return await window.htmlToImage.toJpeg(target, {
-                backgroundColor: backgroundOf(target),
-                filter: (node) => !(node instanceof Element && node.hasAttribute(MARKER)),
-                height: Math.ceil(height),
-                onImageErrorHandler: () => {},
-                pixelRatio: 1,
-                quality: SCREENSHOT_QUALITY,
-                style: { margin: '0' },
-                width: Math.ceil(width),
-            });
-        } catch {
-            return '';
+            return await callback();
         } finally {
-            XMLSerializer.prototype.serializeToString = serialize;
+            if (--captures === 0) {
+                XMLSerializer.prototype.serializeToString = serialize;
+            }
         }
+    };
+
+    // The library fills in the image itself. The sources of a picture would only load again, without a time limit.
+    const isDrawn = (node) => !(node instanceof Element && node.hasAttribute(MARKER))
+        && !(node instanceof HTMLSourceElement && node.parentElement instanceof HTMLPictureElement);
+
+    // A JPEG has no transparency, so the backgrounds behind the element are drawn first.
+    const capture = async (target) => {
+        const { width, height } = target.getBoundingClientRect();
+        const colors = [];
+
+        for (let node = target.parentElement; node !== null; node = node.parentElement) {
+            colors.unshift(getComputedStyle(node).backgroundColor);
+        }
+
+        const drawing = await withXmlAttributes(() => window.htmlToImage.toCanvas(target, {
+            // Read again for every fetch, so the time spent on copying a large element does not count.
+            fetchRequestInit: {
+                get signal() {
+                    return AbortSignal.timeout(FETCH_TIMEOUT);
+                },
+            },
+            filter: isDrawn,
+            height: Math.ceil(height),
+            onImageErrorHandler: () => {},
+            pixelRatio: 1,
+            style: { margin: '0' },
+            width: Math.ceil(width),
+        }));
+
+        const canvas = Object.assign(document.createElement('canvas'), { width: drawing.width, height: drawing.height });
+        const context = canvas.getContext('2d');
+
+        for (const color of ['#fff', ...colors]) {
+            context.fillStyle = color;
+            context.fillRect(0, 0, canvas.width, canvas.height);
+        }
+
+        context.drawImage(drawing, 0, 0);
+
+        return canvas;
+    };
+
+    // One even color shows nothing. The edge does not count: an empty link can have a border or focus ring.
+    const isBlank = (canvas) => {
+        const [left, top] = [canvas.width, canvas.height].map((size) => Math.min(BLANK_EDGE, Math.floor(size / 4)));
+        const { data } = canvas.getContext('2d').getImageData(left, top, canvas.width - 2 * left, canvas.height - 2 * top);
+
+        return data.every((value, index) => Math.abs(value - data[index % 4]) <= BLANK_TOLERANCE);
+    };
+
+    // A shape inside an SVG cannot be drawn on its own, so the whole SVG stands in for it. HTML inside an SVG can.
+    const drawable = (element) => (element instanceof SVGElement && element.closest('svg')) || element;
+
+    // An absolute element is laid out in its containing block, which may be further up than its parent. A fixed element
+    // is laid out in the window, so its parent says nothing about what is under it.
+    const containerOf = (element) => {
+        const { position } = getComputedStyle(element);
+
+        return position === 'fixed' ? null : drawable((position === 'absolute' && element.offsetParent) || element.parentElement);
+    };
+
+    const areaOf = (element) => {
+        const { width, height } = element.getBoundingClientRect();
+
+        return width * height;
+    };
+
+    const isScrolled = (element) => (element.scrollTop !== 0 || element.scrollLeft !== 0) && !(element instanceof HTMLInputElement);
+
+    // A container larger than the window would become unreadable, and one with very many elements takes seconds. The
+    // library draws scrolled content from the top, so it would show other rows than the user sees.
+    const isSuitable = (container, limit) => {
+        const elements = Array.from(container.querySelectorAll('*'));
+
+        return areaOf(container) <= limit && elements.length <= MAX_CONTAINER_ELEMENTS && ![container, ...elements].some(isScrolled);
+    };
+
+    // A row or card is often made clickable with an empty link on top of it. The user then means what is under the link.
+    // So when the screenshot of the picked element shows nothing, the nearest container that does show something is used.
+    const screenshotOf = async (picked, isStopped) => {
+        const target = drawable(picked);
+        const limit = Math.max(window.innerWidth * window.innerHeight, areaOf(target) * 1.1);
+        let fallback = '';
+
+        for (let node = target; node !== null && (node === target || (node !== document.body && isSuitable(node, limit))); node = containerOf(node)) {
+            const { width, height } = node.getBoundingClientRect();
+
+            // An element with display: contents has no box, and text for screen readers only is kept in one of 1 by 1 pixel.
+            if (width <= 1 || height <= 1) {
+                continue;
+            }
+
+            if (isStopped()) {
+                break;
+            }
+
+            const canvas = await capture(node).catch(() => null);
+
+            if (canvas === null) {
+                continue;
+            }
+
+            const image = canvas.toDataURL('image/jpeg', SCREENSHOT_QUALITY);
+
+            if (!isBlank(canvas)) {
+                return image;
+            }
+
+            fallback ||= image;
+        }
+
+        return fallback;
     };
 
     const csrfHeaders = () => {
@@ -180,6 +309,10 @@
     };
 
     const onPointerMove = (event) => {
+        if (capturing) {
+            return;
+        }
+
         const target = pickable(event.target);
         show(highlight, target !== null);
 
@@ -198,7 +331,10 @@
 
         event.preventDefault();
         event.stopImmediatePropagation();
-        choose(target);
+
+        if (!capturing) {
+            choose(target);
+        }
     };
 
     const onKeydown = (event) => {
@@ -216,25 +352,53 @@
     };
 
     const startPicking = () => {
+        hintText.textContent = PICK_HINT;
         show(hint, true);
         listen(true);
     };
 
     const stopPicking = () => {
+        attempt++;
+        capturing = false;
+        launcher.disabled = false;
         listen(false);
         show(hint, false);
         show(highlight, false);
     };
 
+    // Clicks stay blocked until the dialog opens, so an impatient second click does not follow the link.
+    const startCapturing = () => {
+        capturing = true;
+        launcher.disabled = true;
+        hintText.textContent = BUSY_HINT;
+        show(highlight, false);
+
+        // Gives the browser time to show the hint before the capture keeps it busy.
+        return new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)));
+    };
+
     const choose = async (target) => {
+        const current = ++attempt;
+        const isStopped = () => current !== attempt;
+        const chosen = describe(target);
+        await startCapturing();
+        const image = await Promise.race([
+            screenshotOf(target, isStopped).catch(() => ''),
+            new Promise((resolve) => setTimeout(resolve, SCREENSHOT_TIMEOUT, '')),
+        ]);
+
+        if (isStopped()) {
+            return;
+        }
+
         stopPicking();
-        selector = describe(target);
-        screenshot = await capture(target);
+        selector = chosen;
+        screenshot = image;
         preview.src = screenshot;
         message.value = '';
         error.textContent = '';
         showSent(false);
-        dialog.classList.toggle('aom-fb-dialog-dark', isDark(backgroundOf(document.body)));
+        dialog.classList.toggle('aom-fb-dialog-dark', isDarkPage());
         dialog.showModal();
         message.focus();
     };
